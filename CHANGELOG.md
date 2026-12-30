@@ -5,13 +5,38 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); ver
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-30
+
+This release fixes security problems. Anyone who exposes `TBayesianService` should upgrade; until then, restrict it with authorization rules and lower `MaxCandidates` and `MaxTextLength`.
+
+### Security
+- **A small request could take many seconds of CPU.** Words chosen to share a slot of PHP's hash tables made counting a document slow, and a `recommend` request counted its context again for every candidate and category. The counts are now shared between categories and candidates, with the same scores. New limits bound what remains:
+  - `MaxDocumentBytes` (default 1048576) and `MaxDocumentTokens` (default 10000 distinct tokens) on every classifier, for training and scoring. A larger document is refused with `bayesian_document_too_large`; the service answers 413.
+  - `MaxTextLength` of the service now limits all `candidates` together, where it limited each one.
+
+  *Migration:* raise the limits, or set them to `0` for none, if you train or score larger documents. Long documents under a wide `TNGramTokenizer` are the likely case. See docs/configuration.md for the memory a document needs.
+- **`TNGramTokenizer` took time proportional to the square of the length** of a multibyte text. It is now linear, with the same tokens.
+- **A 1 MiB document could exhaust PHP's default 128 MB of memory** under a `TNGramTokenizer`, which needed about 184 MB. It now needs 36 MB for ordinary text and about 75 MB at most within the default limits, with the same tokens.
+- **PostgreSQL cut names at a null byte**, so a model or category named `alice\0x` read and overwrote `alice`. Such names are refused there with `bayesian_storage_name_invalid`, and a token with a null byte is stored under a hash of it.
+- **A Redis model could replace the index of all models** when `KeyPrefix` and its name together were the `IndexKey`. The name is refused with `bayesian_storage_name_invalid`.
+- `print_r()` and `var_dump()` of a SQL or Redis storage no longer show the password.
+
 ### Changed
 - **PHP 8.2 is the minimum** (was 8.1). PRADO `master`, which the package tracks, requires PHP 8.2 since 2026-10-01, so `pradosoft/prado ^4.4@dev` no longer installs on 8.1 and the weekly build had been failing on every leg. `composer.json` declares `php: ^8.2` (platform 8.2) and PHPStan analyses 8.2 to 8.5. *Migration:* run PHP 8.2 or later; nothing in the package's API changes.
 - CI follows the framework's workflow. The matrix is PHP 8.2 to 8.5, the lowest-dependencies leg moves to 8.2, the coverage leg runs on the same 8.2 the single-version jobs use, `actions/checkout` is v7 and `actions/cache` v6, and the full check also runs on macOS and Windows with SQLite only (the Linux matrix still requires every backend). `friendsofphp/php-cs-fixer` and `phpstan/phpstan` are pinned to the exact versions the framework pins (3.95.27 and 2.3.3), and a `.github/dependabot.yml` groups GitHub Actions bumps and the two tools' bumps into weekly pull requests, so a tool release that adds rules arrives as a pull request instead of failing every branch. The file-mode test skips on Windows, which has no POSIX modes.
 
 ### Fixed
+- Withdrawing a document from a per-token model with words the category never had no longer lowers the category's token total by those words, in SQL and Redis. *Migration:* a total that is already too low stays so; retrain the model if you have withdrawn documents that were not trained as they were withdrawn.
+- A model that is refused while loading leaves the classifier as it was. It could keep half of the refused model.
+- A classifier that had loaded a per-token model can load a whole-payload model.
+- Redis training, saving and reading check the result of every command. A write that failed in part returned normally; it now throws `bayesian_storage_redis_write_failed`, and a failed read throws the new `bayesian_storage_redis_read_failed`.
+- Deleting a per-token Redis model, and recounting its histograms, work with a client that has an `OPT_PREFIX`. The delete left the token keys behind.
+- Deleting a per-token SQL model removes all of it or, when a statement fails, nothing.
 - `TSqlBayesianStorage` no longer masks an exception thrown by a handler of the transaction's `OnCommit` event. PRADO `master` raises `OnCommit` after the database commits (and `OnRollback` after it rolls back), so a handler that throws leaves the transaction committed and inactive; the storage's `catch` blocks rolled back unconditionally, which raised `dbtransaction_transaction_inactive` in place of the handler's exception, and the retrying write path could have mistaken it for a lock failure. A rollback now happens only while the transaction is active, and a write whose commit went through is never repeated.
 - Error messages render their arguments again. PRADO `master` now formats message-file entries as ICU MessageFormat patterns, which quote literal text with apostrophes, so every `'{0}'` in `config/errorMessages.txt` rendered the literal `{0}` and is now `''{0}''`. A unit test formats each entry through `MessageFormatter` and fails on an unrendered argument.
+
+### Known issue
+- On MySQL, names and tokens that differ only in case or accents (`Alice` and `alice`, `cafe` and `café`) are one name: one model overwrites the other, and saving a per-token model that holds both tokens fails. Fixing it changes the tables, so it is planned for 0.3. Until then, give models and categories names that differ by more than that.
 
 ## [0.2.0] - 2026-09-21
 
@@ -122,6 +147,7 @@ its Prado3-style short name, so application configuration can use either form.
 - `composer coverage` reports line coverage and CI enforces a floor (`tests/test_tools/check-coverage.php`).
 - `composer integration` (`tests/integration/`) installs the extension into a throwaway consumer project through Composer and verifies the `extra.prado` error-messages, class-map, and bootstrap wiring plus a served request; it runs as its own CI job.
 
-[Unreleased]: https://github.com/belisoful/prado-bayesian/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/belisoful/prado-bayesian/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/belisoful/prado-bayesian/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/belisoful/prado-bayesian/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/belisoful/prado-bayesian/releases/tag/v0.1.0

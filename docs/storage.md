@@ -414,7 +414,8 @@ success (`bayesian_storage_redis_connect_failed`, `bayesian_storage_redis_write_
 
 Unlike the file backend, a path separator in a model name is harmless here. A name is rejected
 when it is empty, contains a null byte, or contains the sequence `:__`, which the per-token
-sub-keys start with (a model named `m:__t:x` would share a key with token `x` of model `m`).
+sub-keys start with (a model named `m:__t:x` would share a key with token `x` of model `m`), or when
+`KeyPrefix` and the name together are the `IndexKey`, which the model would overwrite.
 Two applications sharing one Redis must set both `KeyPrefix` and `IndexKey`: the index of model
 names is a key of its own and does not follow the prefix.
 
@@ -422,7 +423,7 @@ Like the SQL backend, it can also store a model **per token** (`Mode="token"`): 
 string, two category hashes, a token set, one hash per token, and for Bernoulli and Complement
 models a histogram hash, with the document's tokens
 read back in a single pipelined round trip. Training is one `MULTI` of Lua scripts applying
-`HINCRBY` increments, so a document's counts land atomically and any number of processes may
+`HINCRBY` increments, so a document's counts land together and any number of processes may
 train at once ([Concurrency](#concurrency)); the vocabulary size is the cardinality of the token
 set and the document total the sum of the category counts, so neither can drift. Deleting a
 per-token model is one script too, so a trainer racing the delete cannot leave orphan keys. The

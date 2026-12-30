@@ -141,10 +141,25 @@ class TRedisBayesianStorage extends TComponent implements IBayesianHistogramStor
 		LUA;
 
 	/**
+	 * @var string Lua returning what a model's token-hash keys start with, taken from the key of
+	 * its token set.  Redis hands a script its KEYS as they are in the database, with the
+	 * client's `OPT_PREFIX` in front, but its arguments as they were given; a key built from an
+	 * argument would miss the prefix and name nothing.
+	 */
+	private const TOKEN_PREFIX_LUA = <<<'LUA'
+		local function token_prefix(set)
+			return string.sub(set, 1, -5) .. 't:'
+		end
+
+		LUA;
+
+	/**
 	 * @var string Applies one document's token deltas.  KEYS[1] is the token set, KEYS[2] the
-	 * histogram hash and KEYS[3..] the token hashes; ARGV[1] is the category, ARGV[2] the
+	 * histogram hash, KEYS[3] a counter that lives for this write only and KEYS[4..] the token
+	 * hashes; ARGV[1] is the category, ARGV[2] the
 	 * histogram families to move (empty for none), then (token, count, docCount) per hash.
-	 * Every counter is clamped at zero after its increment, and a token that no category's
+	 * Every counter is clamped at zero after its increment, what negative count deltas
+	 * really took away is added to KEYS[3] for {@see CATEGORY_DELTA_SCRIPT}, and a token that no category's
 	 * documents contain any more after a negative document delta is deleted and leaves the
 	 * token set.  Each token's histogram cells are taken away before its counts move and given
 	 * back afterwards, in the same script, so the histograms are never out of step with the
@@ -156,8 +171,9 @@ class TRedisBayesianStorage extends TComponent implements IBayesianHistogramStor
 		local cat = ARGV[1]
 		local families = ARGV[2]
 		local added = 0
-		for i = 1, #KEYS - 2 do
-			local key = KEYS[i + 2]
+		local removed = nil
+		for i = 1, #KEYS - 3 do
+			local key = KEYS[i + 3]
 			local base = 2 + (i - 1) * 3
 			for _, field in ipairs(cells(key, families)) do
 				bump(hist, field, -1)
@@ -165,7 +181,12 @@ class TRedisBayesianStorage extends TComponent implements IBayesianHistogramStor
 			if redis.call('SADD', set, ARGV[base + 1]) == 1 then
 				added = added + 1
 			end
-			if redis.call('HINCRBY', key, 'c' .. cat, tonumber(ARGV[base + 2])) < 0 then
+			local delta = tonumber(ARGV[base + 2])
+			local count = redis.call('HINCRBY', key, 'c' .. cat, delta)
+			if delta < 0 then
+				removed = (removed or 0) - delta + math.min(0, count)
+			end
+			if count < 0 then
 				redis.call('HSET', key, 'c' .. cat, 0)
 			end
 			local docs = tonumber(ARGV[base + 3])
@@ -190,17 +211,21 @@ class TRedisBayesianStorage extends TComponent implements IBayesianHistogramStor
 				bump(hist, field, 1)
 			end
 		end
+		if removed then
+			redis.call('INCRBY', KEYS[3], removed)
+		end
 		return added
 		LUA;
 
 	/**
 	 * @var string Recounts histogram families from every token hash of a model, atomically.
-	 * KEYS[1] is the token set and KEYS[2] the histogram hash; ARGV[1] is the families and
-	 * ARGV[2] the token-key prefix.  Proportional to the vocabulary, so it runs only to migrate
+	 * KEYS[1] is the token set and KEYS[2] the histogram hash; ARGV[1] is the families.
+	 * Proportional to the vocabulary, so it runs only to migrate
 	 * a model stored before histograms existed, or to repair one.  Returns the cells written.
 	 */
-	private const HISTOGRAM_REBUILD_SCRIPT = self::HISTOGRAM_LUA . <<<'LUA'
+	private const HISTOGRAM_REBUILD_SCRIPT = self::HISTOGRAM_LUA . self::TOKEN_PREFIX_LUA . <<<'LUA'
 		local families = ARGV[1]
+		local prefix = token_prefix(KEYS[1])
 		for _, field in ipairs(redis.call('HKEYS', KEYS[2])) do
 			if string.find(families, string.sub(field, 1, 1), 1, true) then
 				redis.call('HDEL', KEYS[2], field)
@@ -208,7 +233,7 @@ class TRedisBayesianStorage extends TComponent implements IBayesianHistogramStor
 		end
 		local totals = {}
 		for _, token in ipairs(redis.call('SMEMBERS', KEYS[1])) do
-			for _, field in ipairs(cells(ARGV[2] .. token, families)) do
+			for _, field in ipairs(cells(prefix .. token, families)) do
 				totals[field] = (totals[field] or 0) + 1
 			end
 		end
@@ -222,14 +247,22 @@ class TRedisBayesianStorage extends TComponent implements IBayesianHistogramStor
 
 	/**
 	 * @var string Applies one document's category deltas.  KEYS[1] is the document-count hash
-	 * and KEYS[2] the token-total hash; ARGV[1] is the category, ARGV[2] and ARGV[3] the
-	 * deltas.  Both counters are clamped at zero.
+	 * and KEYS[2] the token-total hash; KEYS[3] holds how many occurrences the token deltas
+	 * really took away, when any was negative; the total loses no more than that, and the key
+	 * is deleted.  ARGV[1] is the category, ARGV[2] and ARGV[3] the deltas.  Both counters are
+	 * clamped at zero.
 	 */
 	private const CATEGORY_DELTA_SCRIPT = <<<'LUA'
 		if redis.call('HINCRBY', KEYS[1], ARGV[1], tonumber(ARGV[2])) < 0 then
 			redis.call('HSET', KEYS[1], ARGV[1], 0)
 		end
-		if redis.call('HINCRBY', KEYS[2], ARGV[1], tonumber(ARGV[3])) < 0 then
+		local tokens = tonumber(ARGV[3])
+		local removed = redis.call('GET', KEYS[3])
+		if removed then
+			tokens = math.max(tokens, -tonumber(removed))
+		end
+		redis.call('DEL', KEYS[3])
+		if redis.call('HINCRBY', KEYS[2], ARGV[1], tokens) < 0 then
 			redis.call('HSET', KEYS[2], ARGV[1], 0)
 		end
 		return 1
@@ -238,12 +271,13 @@ class TRedisBayesianStorage extends TComponent implements IBayesianHistogramStor
 	/**
 	 * @var string Deletes a per-token model atomically, so a trainer racing the delete cannot
 	 * leave orphan token hashes.  KEYS are the metadata, category, legacy category, token-set,
-	 * index and histogram keys; ARGV[1] is the model name and ARGV[2] the token-key prefix.
+	 * index and histogram keys; ARGV[1] is the model name.
 	 */
-	private const DELETE_SCRIPT = <<<'LUA'
+	private const DELETE_SCRIPT = self::TOKEN_PREFIX_LUA . <<<'LUA'
+		local prefix = token_prefix(KEYS[5])
 		local tokens = redis.call('SMEMBERS', KEYS[5])
 		for _, token in ipairs(tokens) do
-			redis.call('DEL', ARGV[2] .. token)
+			redis.call('DEL', prefix .. token)
 		end
 		redis.call('DEL', KEYS[1], KEYS[2], KEYS[3], KEYS[4], KEYS[5], KEYS[7])
 		redis.call('SREM', KEYS[6], ARGV[1])
@@ -333,7 +367,8 @@ class TRedisBayesianStorage extends TComponent implements IBayesianHistogramStor
 	 * name.  A path separator is harmless here, so a name is rejected only when it is empty,
 	 * contains a null byte (which would truncate the key), or contains `:__`, the sequence the
 	 * per-token sub-keys start with — a model named `m:__t:x` would share a key with token `x`
-	 * of model `m`.
+	 * of model `m` — or when its key would be {@see getIndexKey IndexKey}, whose list of every
+	 * model it would overwrite.
 	 * @param string $name The model name.
 	 * @throws TInvalidDataValueException When the name is invalid.
 	 * @return string The storage key.
@@ -343,7 +378,11 @@ class TRedisBayesianStorage extends TComponent implements IBayesianHistogramStor
 		if ($name === '' || strpbrk($name, "\0") !== false || str_contains($name, self::RESERVED)) {
 			throw new TInvalidDataValueException('bayesian_storage_name_invalid', $name);
 		}
-		return $this->_keyPrefix . $name;
+		$key = $this->_keyPrefix . $name;
+		if ($key === $this->_indexKey) {
+			throw new TInvalidDataValueException('bayesian_storage_name_invalid', $name);
+		}
+		return $key;
 	}
 
 	/**
@@ -408,6 +447,36 @@ class TRedisBayesianStorage extends TComponent implements IBayesianHistogramStor
 	private function histogramKey(string $name): string
 	{
 		return $this->key($name) . self::RESERVED . 'hist';
+	}
+
+	/**
+	 * Returns the key of the counter that carries what a training write's token deltas really
+	 * took away to its category delta.  It exists only inside the write's transaction.
+	 * @param string $name The model name.
+	 * @return string The key.
+	 */
+	private function removedKey(string $name): string
+	{
+		return $this->key($name) . self::RESERVED . 'removed';
+	}
+
+	/**
+	 * Runs the queued commands of a transaction or pipeline and checks each of their results.
+	 * Redis does not undo a transaction when one of its commands fails, so the commands around
+	 * a failed one may have taken effect.
+	 * @param Redis $queue The client, as `multi()` returned it.
+	 * @param string $key The model's key, for the message.
+	 * @param string $error The error code to throw with.
+	 * @throws TInvalidOperationException When the transaction was refused or a command in it failed.
+	 * @return array<int, mixed> The results.
+	 */
+	private static function execute(Redis $queue, string $key, string $error = 'bayesian_storage_redis_write_failed'): array
+	{
+		$results = $queue->exec();
+		if (!is_array($results) || in_array(false, $results, true)) {
+			throw new TInvalidOperationException($error, $key);
+		}
+		return array_values($results);
 	}
 
 	/**
@@ -575,7 +644,6 @@ class TRedisBayesianStorage extends TComponent implements IBayesianHistogramStor
 				$this->_indexKey,
 				$this->histogramKey($name),
 				$name,
-				$this->tokenKeyPrefix($name),
 			], 7);
 			if ($result === false) {
 				throw new TInvalidOperationException('bayesian_storage_redis_write_failed', $key);
@@ -698,7 +766,7 @@ class TRedisBayesianStorage extends TComponent implements IBayesianHistogramStor
 		if ($meta !== null) {
 			$tx->set($this->key($name), TBayesianPayload::encodeTokenMeta($meta, self::TOKEN_LAYOUT_VERSION));
 		}
-		$tx->exec();
+		self::execute($tx, $this->key($name));
 	}
 
 	/**
@@ -751,7 +819,7 @@ class TRedisBayesianStorage extends TComponent implements IBayesianHistogramStor
 		foreach (TBayesianTokenHistogram::build($tokens, TBayesianTokenHistogram::families($meta['histograms'] ?? null)) as $field => $count) {
 			$tx->hSet($histogramKey, (string) $field, (string) $count);
 		}
-		$tx->exec();
+		self::execute($tx, $metaKey);
 		$this->_layoutChecked[$name] = true;
 	}
 
@@ -825,7 +893,8 @@ class TRedisBayesianStorage extends TComponent implements IBayesianHistogramStor
 	 * `HGETALL`s rather than being chunked the way the SQL `IN` list is.
 	 * @param string $name The model name.
 	 * @param string[] $tokens The tokens to fetch.
-	 * @throws TInvalidOperationException When the storage is not in per-token mode.
+	 * @throws TInvalidOperationException When the storage is not in per-token mode, or Redis
+	 * refuses the read.
 	 * @return array<string, array<string, array{count:int, docCount:int}>> The statistics.
 	 */
 	public function loadTokens(string $name, array $tokens): array
@@ -839,11 +908,9 @@ class TRedisBayesianStorage extends TComponent implements IBayesianHistogramStor
 		foreach ($unique as $token) {
 			$pipe->hGetAll($this->tokenKey($name, $token));
 		}
-		$results = $pipe->exec();
+		// A failed read must not be mistaken for tokens the model does not know.
+		$results = self::execute($pipe, $this->key($name), 'bayesian_storage_redis_read_failed');
 		$out = [];
-		if (!is_array($results)) {
-			return [];
-		}
 		foreach ($unique as $i => $token) {
 			$hash = $results[$i] ?? [];
 			if (!is_array($hash) || $hash === []) {
@@ -868,7 +935,8 @@ class TRedisBayesianStorage extends TComponent implements IBayesianHistogramStor
 	 * @param array<string, mixed> $meta The model-level state to store alongside; `totalDocuments`
 	 * and `vocabularySize` in it are ignored, and an empty array leaves the stored metadata as it is.
 	 * @param array{documentCount?:int, totalTokens?:int} $categoryStats The category's increments.
-	 * @throws TInvalidOperationException When the storage is not in per-token mode.
+	 * @throws TInvalidOperationException When the storage is not in per-token mode, or Redis
+	 * refuses a command, in which case part of the document may have been recorded.
 	 * @throws TInvalidDataValueException When the metadata cannot be JSON-encoded, or the model's
 	 * layout is newer than this release reads.
 	 */
@@ -889,9 +957,10 @@ class TRedisBayesianStorage extends TComponent implements IBayesianHistogramStor
 		$rebuild = array_diff($families, $stored) !== [];
 		$moved = $rebuild ? '' : implode('', $families);
 
+		$removedKey = $this->removedKey($name);
 		$tx = $redis->multi();
 		foreach (array_chunk($tokenDeltas, self::TOKEN_CHUNK, true) as $chunk) {
-			$keys = [$tokenSetKey, $histogramKey];
+			$keys = [$tokenSetKey, $histogramKey, $removedKey];
 			$args = [$category, $moved];
 			foreach ($chunk as $token => $delta) {
 				$token = (string) $token;
@@ -905,18 +974,19 @@ class TRedisBayesianStorage extends TComponent implements IBayesianHistogramStor
 		$tx->eval(self::CATEGORY_DELTA_SCRIPT, [
 			$this->categoryDocumentsKey($name),
 			$this->categoryTokensKey($name),
+			$removedKey,
 			$category,
 			(string) (int) ($categoryStats['documentCount'] ?? 0),
 			(string) (int) ($categoryStats['totalTokens'] ?? 0),
-		], 2);
+		], 3);
 		if ($rebuild) {
-			$tx->eval(self::HISTOGRAM_REBUILD_SCRIPT, [$tokenSetKey, $histogramKey, implode('', $families), $this->tokenKeyPrefix($name)], 2);
+			$tx->eval(self::HISTOGRAM_REBUILD_SCRIPT, [$tokenSetKey, $histogramKey, implode('', $families)], 2);
 		}
 		$tx->sAdd($this->_indexKey, $name);
 		if ($encoded !== null) {
 			$tx->set($this->key($name), $encoded);
 		}
-		$tx->exec();
+		self::execute($tx, $this->key($name));
 	}
 
 	/**
@@ -962,9 +1032,9 @@ class TRedisBayesianStorage extends TComponent implements IBayesianHistogramStor
 		$families = TBayesianTokenHistogram::families(array_merge($families, TBayesianTokenHistogram::families($meta['histograms'] ?? null)));
 		$meta['histograms'] = $families;
 		$tx = $redis->multi();
-		$tx->eval(self::HISTOGRAM_REBUILD_SCRIPT, [$this->tokenSetKey($name), $this->histogramKey($name), implode('', $families), $this->tokenKeyPrefix($name)], 2);
+		$tx->eval(self::HISTOGRAM_REBUILD_SCRIPT, [$this->tokenSetKey($name), $this->histogramKey($name), implode('', $families)], 2);
 		$tx->set($this->key($name), TBayesianPayload::encodeTokenMeta($meta, self::TOKEN_LAYOUT_VERSION));
-		$tx->exec();
+		self::execute($tx, $this->key($name));
 	}
 
 	/**
@@ -984,6 +1054,18 @@ class TRedisBayesianStorage extends TComponent implements IBayesianHistogramStor
 		}
 		sort($names);
 		return $names;
+	}
+
+	/**
+	 * Keeps the password out of what `print_r()`, `var_dump()` and error pages show.
+	 * @return array<string, mixed> The state to show.
+	 * @since 0.2.1
+	 */
+	public function __debugInfo(): array
+	{
+		$state = (array) $this;
+		$state["\0" . self::class . "\0_password"] = $this->_password === null ? null : '(set)';
+		return $state;
 	}
 
 	/**

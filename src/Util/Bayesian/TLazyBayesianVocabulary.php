@@ -68,6 +68,9 @@ class TLazyBayesianVocabulary implements IBayesianVocabulary
 	/** @var array<string, bool> The tokens the current batch covers, whether or not they exist. */
 	private array $_fetched = [];
 
+	/** @var string[] The token list last prefetched, all of it covered by the current batch. */
+	private array $_covered = [];
+
 	/** @var int Bumped whenever the model is re-read, for {@see getStateSignature()}. */
 	private int $_generation = 0;
 
@@ -140,6 +143,7 @@ class TLazyBayesianVocabulary implements IBayesianVocabulary
 		}
 		$this->_batch = [];
 		$this->_fetched = [];
+		$this->_covered = [];
 		$this->_histograms = [];
 		$this->_generation++;
 	}
@@ -256,20 +260,32 @@ class TLazyBayesianVocabulary implements IBayesianVocabulary
 	 */
 	public function prefetch(array $tokens): void
 	{
+		$tokens = array_values($tokens);
+		// What a list has in common with the start of the last one is in the batch already.  A
+		// recommender's documents differ only at their end, and looking tokens up is slow for a
+		// text of words chosen to share a hash.
+		$covered = $this->_covered;
+		$shared = 0;
+		$limit = min(count($covered), count($tokens));
+		while ($shared < $limit && $covered[$shared] === $tokens[$shared]) {
+			$shared++;
+		}
 		$wanted = [];
-		foreach ($tokens as $token) {
-			$token = (string) $token;
+		for ($i = $shared, $count = count($tokens); $i < $count; $i++) {
+			$token = (string) $tokens[$i];
 			if (!isset($this->_fetched[$token])) {
 				$wanted[$token] = true;
 			}
 		}
 		if ($wanted === []) {
+			$this->_covered = $tokens;
 			return;
 		}
 		if (count($this->_fetched) + count($wanted) > $this->_maxBatchTokens && $this->_fetched !== []) {
 			// Start over from this document rather than growing without bound.
 			$this->_batch = [];
 			$this->_fetched = [];
+			$this->_covered = [];
 			$wanted = [];
 			foreach ($tokens as $token) {
 				$wanted[(string) $token] = true;
@@ -284,6 +300,7 @@ class TLazyBayesianVocabulary implements IBayesianVocabulary
 		foreach ($wanted as $token => $_) {
 			$this->_fetched[(string) $token] = true;
 		}
+		$this->_covered = $tokens;
 	}
 
 	/**

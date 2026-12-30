@@ -162,7 +162,7 @@ class TBayesianService extends TService implements IPermissions
 	/** @var ?string The id of the TBayesianModule to source the classifier from; null = auto-detect. */
 	private ?string $_moduleID = null;
 
-	/** @var int The maximum accepted byte length of `text`, the joined `context`, and each candidate; 0 disables the limit. */
+	/** @var int The maximum accepted byte length of `text`, of the joined `context`, and of all candidates together; 0 disables the limit. */
 	private int $_maxTextLength = 65536;
 
 	/** @var int The maximum number of `candidates` entries accepted; 0 disables the limit. */
@@ -288,7 +288,7 @@ class TBayesianService extends TService implements IPermissions
 			$status = $e->getStatusCode();
 			$result = ['error' => $e->getErrorCode(), 'message' => $e->getErrorMessage()];
 		} catch (TInvalidDataValueException $e) {
-			$status = in_array($e->getErrorCode(), ['bayesian_service_text_too_long', 'bayesian_service_candidates_too_many'], true) ? 413 : 400;
+			$status = in_array($e->getErrorCode(), ['bayesian_service_text_too_long', 'bayesian_service_candidates_too_many', 'bayesian_document_too_large'], true) ? 413 : 400;
 			$result = ['error' => $e->getErrorCode(), 'message' => $e->getErrorMessage()];
 		} catch (TInvalidOperationException $e) {
 			$status = 503;
@@ -507,7 +507,7 @@ class TBayesianService extends TService implements IPermissions
 
 	/**
 	 * Handles the recommend action.  Takes `context[]` and `candidates[]` lists; the joined
-	 * context and each candidate are bounded by {@see getMaxTextLength MaxTextLength} and the
+	 * context and the candidates together are bounded by {@see getMaxTextLength MaxTextLength} and the
 	 * candidate count by {@see getMaxCandidates MaxCandidates}, since every candidate costs a
 	 * classification of the context plus that candidate.
 	 * @param array<string, mixed> $params The service parameters.
@@ -524,9 +524,8 @@ class TBayesianService extends TService implements IPermissions
 			throw new TInvalidDataValueException('bayesian_service_candidates_too_many', (string) $this->_maxCandidates);
 		}
 		$this->assertLength('context', strlen(implode(' ', $context)));
-		foreach ($candidates as $candidate) {
-			$this->assertLength('candidates', strlen($candidate));
-		}
+		// Together, because the work of a request grows with all of them.
+		$this->assertLength('candidates', array_sum(array_map('strlen', $candidates)));
 		return [
 			'scores' => $this->getRecommender()->recommend($context, $candidates),
 		];
@@ -720,8 +719,8 @@ class TBayesianService extends TService implements IPermissions
 
 	/**
 	 * Sets the maximum accepted byte length of the `text` parameter, of the joined `context`
-	 * list, and of each `candidates` entry.  Classification cost grows with input size, so a
-	 * cap (default 65536) bounds the work a single request can demand.  Set 0 to disable.
+	 * list, and of all `candidates` entries together.  Classification cost grows with input
+	 * size, so a cap (default 65536) bounds the work a single request can demand.  Set 0 to disable.
 	 * @param int $value The maximum length in bytes; values < 0 are treated as 0.
 	 */
 	public function setMaxTextLength(int $value): void

@@ -91,19 +91,33 @@ class TBayesianRecommender extends TComponent implements IBayesianRecommender
 			);
 		}
 		$contextText = trim(implode(' ', $context));
-		$scores = [];
+		$identifiers = [];
 		foreach ($candidates as $candidate) {
 			$candidate = trim((string) $candidate);
 			// A candidate identifier is a unique result key; do not rescore a repeat.
-			if ($candidate === '' || array_key_exists($candidate, $scores)) {
-				continue;
+			if ($candidate !== '') {
+				$identifiers[$candidate] = true;
 			}
-			$probe = trim($contextText . ' ' . $candidate);
-			$distribution = $this->_classifier->score($probe);
-			$scores[$candidate] = $distribution[$this->_positiveCategory] ?? 0.0;
 		}
-		if ($scores === []) {
+		if ($identifiers === []) {
 			throw new TInvalidDataValueException('bayesian_recommendation_candidates_empty');
+		}
+		$classifier = $this->_classifier;
+		$scores = [];
+		if ($classifier instanceof TNaiveBayesClassifier) {
+			// Every probe begins with the context, whose tokens are then counted once.
+			$probes = static function () use ($identifiers, $contextText): \Generator {
+				foreach ($identifiers as $candidate => $_) {
+					yield $candidate => trim($contextText . ' ' . $candidate);
+				}
+			};
+			foreach ($classifier->scoreEach($probes()) as $candidate => $distribution) {
+				$scores[$candidate] = $distribution[$this->_positiveCategory] ?? 0.0;
+			}
+		} else {
+			foreach ($identifiers as $candidate => $_) {
+				$scores[$candidate] = $classifier->score(trim($contextText . ' ' . $candidate))[$this->_positiveCategory] ?? 0.0;
+			}
 		}
 		arsort($scores);
 		return $scores;

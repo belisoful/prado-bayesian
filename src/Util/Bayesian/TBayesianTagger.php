@@ -192,18 +192,16 @@ class TBayesianTagger extends TComponent implements IBayesianTagger
 	/**
 	 * Tokenizes a document once, so every category it is trained under sees the same tokens.
 	 * @param string|string[] $document The document.
+	 * @throws TInvalidDataValueException When the document is larger than the classifier's
+	 * limits allow.
 	 * @return string[] The tokens.
 	 */
 	private function tokens($document): array
 	{
 		if (is_array($document)) {
-			$tokens = [];
-			foreach ($document as $token) {
-				$tokens[] = (string) $token;
-			}
-			return $tokens;
+			return $this->_classifier->tokenize(array_map('strval', $document));
 		}
-		return $this->_classifier->getTokenizer()->tokenize((string) $document);
+		return $this->_classifier->tokenize((string) $document);
 	}
 
 	/**

@@ -28,7 +28,8 @@ with a CHANGELOG entry; you will be told when it ships and may then disclose.
   reaches it, each request costs a classification, and the scores describe the model. Restrict
   it with its authorization rules or PRADO's permissions manager before exposing it, or keep it
   behind a proxy that does; see [docs/configuration.md](docs/configuration.md#access-control).
-  Its input is bounded by `MaxTextLength` and `MaxCandidates`.
+  Its input is bounded by `MaxTextLength` and `MaxCandidates`, and every document by the
+  classifier's `MaxDocumentBytes` and `MaxDocumentTokens`.
 - **Model names and SQL table names are validated** before they reach the filesystem or a SQL
   statement (no path separators, dots or null bytes in a file name; a plain identifier of at most
   48 characters for a table). Tokens and category names are only ever bound parameters.

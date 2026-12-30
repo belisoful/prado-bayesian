@@ -293,7 +293,7 @@ $label  = $module->getClassifier()->classify($text);
 | `?bayesian&action=recommend&context[]=red+shoes&candidates[]=red+hat&candidates[]=blue+hat` | `{"scores":{"red hat":0.7,"blue hat":0.4}}` (always a JSON object, highest first) |
 | `?bayesian&action=tag&text=escape+the+query+parameters` | `{"tags":{"php":0.91,"security":0.78},"calibrated":false}` (labels above `TagThreshold`, highest first, at most `MaxTags`) |
 
-Errors are JSON with an HTTP status: `400` `{"error":"bayesian_service_text_required",...}` for a missing/malformed parameter or unknown action, `401`/`403` when access is refused, `413` when `text`, the joined `context` or a candidate exceeds `MaxTextLength` (default 65536 bytes, `0` = unlimited) or more than `MaxCandidates` (default 100) candidates are sent, and `503` `bayesian_classifier_not_trained` when no model has been trained yet. `ModuleID` selects which `TBayesianModule` supplies the classifier (default: the first one registered).
+Errors are JSON with an HTTP status: `400` `{"error":"bayesian_service_text_required",...}` for a missing/malformed parameter or unknown action, `401`/`403` when access is refused, `413` when `text`, the joined `context` or the candidates together exceed `MaxTextLength` (default 65536 bytes, `0` = unlimited), more than `MaxCandidates` (default 100) candidates are sent, or a document exceeds the classifier's own limits, and `503` `bayesian_classifier_not_trained` when no model has been trained yet. `ModuleID` selects which `TBayesianModule` supplies the classifier (default: the first one registered).
 
 ### Multiple models
 

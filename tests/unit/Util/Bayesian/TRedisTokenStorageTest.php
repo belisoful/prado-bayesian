@@ -433,18 +433,18 @@ class TRedisTokenStorageTest extends PHPUnit\Framework\TestCase
 		self::assertSame(1, $rows['cheap']['spam']['count']);
 		self::assertSame(2, $storage->loadTokenCategories('m')['spam']['totalTokens']);
 
-		$storage->applyDeltas('m', 'spam', ['cheap' => ['count' => -10, 'docCount' => -10]], [], ['documentCount' => -10, 'totalTokens' => -10]);
+		$storage->applyDeltas('m', 'spam', ['cheap' => ['count' => -10, 'docCount' => -10], 'pills' => ['count' => -10, 'docCount' => -10]], [], ['documentCount' => -10, 'totalTokens' => -10]);
 		$rows = $storage->loadTokens('m', ['cheap']);
 		self::assertSame(['count' => 0, 'docCount' => 0], $rows['cheap']['spam'] ?? ['count' => 0, 'docCount' => 0], 'clamped at zero');
 		$categories = $storage->loadTokenCategories('m');
 		self::assertSame(['documentCount' => 0, 'totalTokens' => 0], $categories['spam']);
 		$meta = $storage->loadTokenMeta('m');
 		self::assertSame(1, $meta['totalDocuments']);
-		self::assertSame(3, $meta['vocabularySize'], 'a token no document contains any more leaves the vocabulary');
+		self::assertSame(2, $meta['vocabularySize'], 'a token no document contains any more leaves the vocabulary');
 
 		$storage->applyDeltas('m', 'spam', ['never' => ['count' => -3, 'docCount' => -1]], [], ['documentCount' => 0, 'totalTokens' => 0]);
 		self::assertArrayNotHasKey('never', $storage->loadTokens('m', ['never']), 'a token no document contains is gone');
-		self::assertSame(3, $storage->loadTokenMeta('m')['vocabularySize']);
+		self::assertSame(2, $storage->loadTokenMeta('m')['vocabularySize']);
 	}
 
 	public function testCountersAreDerivedFromTheKeysNotFromTheMetaArgument()

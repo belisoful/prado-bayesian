@@ -225,6 +225,8 @@ interface:
 const FORMAT_VERSION = 1             // written into every payload as formatVersion
 isSpam($document): bool
 logScores($document): array          // raw log-posteriors, keyed by category
+scoreEach(iterable $documents): array   // score() of each, sharing the work of documents that begin alike
+tokenize($document): array           // the tokens, within the two limits below
 calibrate(TBayesianTrainingSet $heldOut): TTemperatureScaling
 getCalibration(): ?TTemperatureScaling   setCalibration(?TTemperatureScaling $value): void
 getIsCalibrated(): bool
@@ -232,6 +234,8 @@ getExtraState(string $owner): ?array     setExtraState(string $owner, ?array $st
 getUseTfidf(): bool                  setUseTfidf(bool $value): void
 getAlpha(): float                    setAlpha(float $value): void       // must be positive and finite
 getSpamCategory(): string            setSpamCategory(string $value): void
+getMaxDocumentBytes(): int           setMaxDocumentBytes(int $value): void    // default 1048576, 0 for no limit
+getMaxDocumentTokens(): int          setMaxDocumentTokens(int $value): void   // distinct; default 10000, 0 for no limit
 ```
 
 `score()` returns normalized Naive Bayes scores until a calibration is installed, then

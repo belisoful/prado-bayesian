@@ -197,12 +197,24 @@ classifies and recommends, and offers no training, saving, or deletion.
 
 `ModuleID` names the `TBayesianModule` to source the classifier from; without it the service uses
 the first `TBayesianModule` registered in the application. `MaxTextLength` caps the `text`
-parameter, the joined `context` list and each `candidates` entry, in bytes (default 65536);
+parameter, the joined `context` list and all `candidates` entries together, in bytes (default 65536);
 `MaxCandidates` caps the number of candidates a `recommend` request may send (default 100). Set
 either to `0` to disable it. Classification cost grows with input size and every candidate costs a
 classification, so the caps bound what one request can demand. `TagThreshold` (default 0.5) and
 `MaxTags` (default 0, unlimited) shape the `tag` action, which runs a `TBayesianTagger` over the
 service's classifier — a `TNaiveBayesClassifier` trained through a tagger.
+
+The classifier has limits of its own, for training and scoring alike: `MaxDocumentBytes` (default
+1048576, 1 MiB) and `MaxDocumentTokens` (default 10000 distinct tokens). A larger document is
+refused with `bayesian_document_too_large`, which the service answers with status 413. Set them on
+the `<classifier>` element, `0` for no limit. Long documents under a wide `TNGramTokenizer` can
+hold more than 10000 distinct tokens; raise `MaxDocumentTokens` for those. The limits belong to
+the classifier object and are not saved with a model.
+
+A document at the default byte limit needs up to about 30 MB of memory split into words, and up to
+about 75 MB split into character n-grams, which fits PHP's default `memory_limit` of 128 MB.
+Without the token limit, training on a long text with few repeated n-grams needs far more: about
+240 MB for 1 MiB. Raise `memory_limit` along with `MaxDocumentTokens`.
 
 ### Access control
 
@@ -303,7 +315,7 @@ Errors are JSON too, with a matching HTTP status:
 | 400 | Missing or non-string `text`, an array where a scalar was expected, no candidates, unknown `action` |
 | 401 | Access refused for a guest, or rules are configured but the application has no user; also a denied permission for an anonymous caller |
 | 403 | Access refused for an authenticated user, by a rule or a missing permission |
-| 413 | `text`, the joined `context` or a candidate exceeds `MaxTextLength`, or more than `MaxCandidates` candidates were sent |
+| 413 | `text`, the joined `context` or the candidates together exceed `MaxTextLength`, more than `MaxCandidates` candidates were sent, or a document exceeds the classifier's `MaxDocumentBytes` or `MaxDocumentTokens` |
 | 503 | The classifier has not been trained yet |
 
 A server-side misconfiguration — no classifier resolvable at all — propagates to the framework's
@@ -324,6 +336,7 @@ All codes live in `config/errorMessages.txt` and are registered system-wide via
 | `bayesian_classifier_not_trained` | Classifying or recommending before any training |
 | `bayesian_classifier_score_undefined` | Trained, but every category scored `-INF` or `NaN` |
 | `bayesian_alpha_invalid` | `Alpha` is not a positive finite number |
+| `bayesian_document_too_large` | A document exceeds the classifier's `MaxDocumentBytes` or `MaxDocumentTokens` |
 | `bayesian_classifier_class_invalid` | A configured classifier class does not implement `IBayesianClassifier` |
 | `bayesian_classifier_id_unknown` | `getClassifier($id)` named a classifier the module was not configured with |
 
@@ -347,7 +360,7 @@ All codes live in `config/errorMessages.txt` and are registered system-wide via
 | `bayesian_classifier_model_missing` | `load()` named a model the storage does not hold |
 | `bayesian_classifier_kind_mismatch` | Loading a payload saved by a different classifier variant |
 | `bayesian_storage_class_invalid` | A configured storage class does not implement `IBayesianStorage` |
-| `bayesian_storage_name_invalid` | A model name is empty, starts with a dot, holds a path separator or null byte, or (Redis) contains the reserved sequence `:__` |
+| `bayesian_storage_name_invalid` | A model name is empty, starts with a dot, holds a path separator or null byte, (Redis) contains the reserved sequence `:__` or names the `IndexKey`, or (PostgreSQL) a model or category name holds a null byte |
 | `bayesian_storage_encode_failed` | The payload could not be encoded to JSON |
 | `bayesian_model_format_unsupported` | A payload's `formatVersion` is newer than this release reads |
 
@@ -395,7 +408,8 @@ All codes live in `config/errorMessages.txt` and are registered system-wide via
 | --- | --- |
 | `bayesian_storage_redis_missing` | `ext-redis` is not loaded |
 | `bayesian_storage_redis_connect_failed` | Connect, `AUTH`, or `SELECT` failed |
-| `bayesian_storage_redis_write_failed` | Redis rejected a write command |
+| `bayesian_storage_redis_write_failed` | Redis rejected a write command; a training write may have been recorded in part |
+| `bayesian_storage_redis_read_failed` | Redis rejected the read of a document's tokens |
 
 ### Tokenizers
 
@@ -420,7 +434,7 @@ All codes live in `config/errorMessages.txt` and are registered system-wide via
 | Code | Raised when |
 | --- | --- |
 | `bayesian_service_text_required` | The `text` parameter is missing |
-| `bayesian_service_text_too_long` | `text`, the joined `context` or a candidate exceeds `MaxTextLength` |
+| `bayesian_service_text_too_long` | `text`, the joined `context` or the candidates together exceed `MaxTextLength` |
 | `bayesian_service_candidates_too_many` | More than `MaxCandidates` candidates were sent |
 | `bayesian_service_parameter_invalid` | A parameter has the wrong shape |
 | `bayesian_service_action_unknown` | `action` is none of `classify`, `recommend` and `tag` |

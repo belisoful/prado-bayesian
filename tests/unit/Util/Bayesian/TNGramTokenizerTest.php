@@ -214,6 +214,56 @@ class TNGramTokenizerTest extends PHPUnit\Framework\TestCase
 		}
 	}
 
+	/**
+	 * The n-grams of normalized text, built the plain way from an array of its characters.
+	 * @param string $text
+	 * @param int $n
+	 * @param bool $pad
+	 */
+	private static function plainNGrams(string $text, int $n, bool $pad): array
+	{
+		$units = mb_str_split($text);
+		if ($units === [] || $n === 1) {
+			return $units;
+		}
+		$blank = array_fill(0, $n - 1, ' ');
+		if (count($units) < $n) {
+			return $pad ? [implode('', array_slice(array_merge($units, $blank), 0, $n))] : [];
+		}
+		$tokens = [];
+		for ($i = 1; $pad && $i < $n; $i++) {
+			$tokens[] = implode('', array_slice($units, 0, $i)) . str_repeat(' ', $n - $i);
+		}
+		for ($i = 0; $i <= count($units) - $n; $i++) {
+			$tokens[] = implode('', array_slice($units, $i, $n));
+		}
+		for ($i = $n - 1; $pad && $i > 0; $i--) {
+			$tokens[] = str_repeat(' ', $n - $i) . implode('', array_slice($units, -$i));
+		}
+		return $tokens;
+	}
+
+	public function testCharacterNGramsEqualThePlainConstruction()
+	{
+		mt_srand(7);
+		$characters = ['a', 'b', '0', ' ', "\0", 'é', '日', '😀', "\u{301}", "\u{FFFD}"];
+		foreach ([3, count($characters)] as $alphabet) {
+			for ($i = 0; $i < 1500; $i++) {
+				$text = '';
+				for ($j = mt_rand(0, 14); $j > 0; $j--) {
+					$text .= $characters[mt_rand(0, $alphabet - 1)];
+				}
+				$text = trim((string) preg_replace('/\s+/u', ' ', $text));
+				$n = mt_rand(1, 6);
+				$pad = (bool) mt_rand(0, 1);
+				$tokenizer = new TNGramTokenizer();
+				$tokenizer->setN($n);
+				$tokenizer->setPad($pad);
+				self::assertSame(self::plainNGrams($text, $n, $pad), $tokenizer->tokenize($text), json_encode([$text, $n, $pad]));
+			}
+		}
+	}
+
 	public function testWordTokenizerIsReplaceable()
 	{
 		$tokenizer = new TNGramTokenizer();

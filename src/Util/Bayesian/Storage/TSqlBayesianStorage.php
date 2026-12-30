@@ -603,16 +603,20 @@ class TSqlBayesianStorage extends TComponent implements IBayesianHistogramStorag
 	 * A token up to {@see MAX_TOKEN_LENGTH} characters of valid UTF-8 is its own key.  A longer
 	 * one — a URL from a regex tokenizer, a run of characters — would not fit MySQL's or
 	 * PostgreSQL's `VARCHAR(191)` column, and a token that is not valid UTF-8 would be refused
-	 * by PostgreSQL outright.  Those are stored under a surrogate: the first
+	 * by PostgreSQL outright, as is one with a null byte.  Those are stored under a surrogate: the first
 	 * {@see TOKEN_PREFIX_LENGTH} characters, a `~`, and 40 hex digits of the token's SHA-1, so
 	 * two distinct long tokens stay distinct and the same token always maps to the same row.
 	 * The encoding is applied on every path (save, training, lookup), so callers never see it.
 	 * @param string $token The token.
 	 * @return string The storage key.
 	 */
-	private static function encodeToken(string $token): string
+	private function encodeToken(string $token): string
 	{
 		$valid = mb_check_encoding($token, 'UTF-8');
+		if ($valid && str_contains($token, "\0") && $this->getDbConnection()->getDriverName() === 'pgsql') {
+			// PostgreSQL text cannot hold a null byte: the driver cuts the value there.
+			$valid = false;
+		}
 		if ($valid && strlen($token) <= self::MAX_TOKEN_LENGTH) {
 			// Bytes bound characters, so this is the common case with no multibyte scan.
 			return $token;
@@ -631,14 +635,28 @@ class TSqlBayesianStorage extends TComponent implements IBayesianHistogramStorag
 	 * @param string[] $tokens The tokens.
 	 * @return array<string, string> The storage keys and the tokens they stand for.
 	 */
-	private static function encodeTokens(array $tokens): array
+	private function encodeTokens(array $tokens): array
 	{
 		$map = [];
 		foreach ($tokens as $token) {
 			$token = (string) $token;
-			$map[self::encodeToken($token)] = $token;
+			$map[$this->encodeToken($token)] = $token;
 		}
 		return $map;
+	}
+
+	/**
+	 * Refuses a model or category name PostgreSQL cannot hold.  Its text ends at a null byte, so
+	 * the name `alice\0x` would read and overwrite what belongs to `alice`.
+	 * @param string $name The name.
+	 * @throws TInvalidDataValueException When the name contains a null byte and the database is
+	 * PostgreSQL.
+	 */
+	private function assertName(string $name): void
+	{
+		if (str_contains($name, "\0") && $this->getDbConnection()->getDriverName() === 'pgsql') {
+			throw new TInvalidDataValueException('bayesian_storage_name_invalid', $name);
+		}
 	}
 
 	/**
@@ -652,6 +670,7 @@ class TSqlBayesianStorage extends TComponent implements IBayesianHistogramStorag
 	public function save(string $name, array $payload): void
 	{
 		$this->ensureConnection();
+		$this->assertName($name);
 		$encoded = json_encode($payload, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
 		if ($encoded === false) {
 			throw new TInvalidDataValueException('bayesian_storage_encode_failed', json_last_error_msg());
@@ -671,6 +690,7 @@ class TSqlBayesianStorage extends TComponent implements IBayesianHistogramStorag
 	public function load(string $name): ?array
 	{
 		$this->ensureConnection();
+		$this->assertName($name);
 		$sql = sprintf('SELECT payload FROM %s WHERE name = :name', $this->_table);
 		$command = $this->getDbConnection()->createCommand($sql);
 		$command->bindValue(':name', $name);
@@ -695,6 +715,7 @@ class TSqlBayesianStorage extends TComponent implements IBayesianHistogramStorag
 	public function exists(string $name): bool
 	{
 		$this->ensureConnection();
+		$this->assertName($name);
 		$sql = sprintf('SELECT 1 FROM %s WHERE name = :name LIMIT 1', $this->_table);
 		$command = $this->getDbConnection()->createCommand($sql);
 		$command->bindValue(':name', $name);
@@ -702,7 +723,8 @@ class TSqlBayesianStorage extends TComponent implements IBayesianHistogramStorag
 	}
 
 	/**
-	 * Removes a previously-saved payload.  Removing a non-existent name is a no-op.
+	 * Removes a previously-saved model: all of it or, when a statement fails, nothing.  Removing
+	 * a non-existent name is a no-op.
 	 * @param string $name The model name.
 	 * @throws TConfigurationException When the connection cannot be opened.
 	 * @throws TDbException When the statement fails.
@@ -710,17 +732,37 @@ class TSqlBayesianStorage extends TComponent implements IBayesianHistogramStorag
 	public function delete(string $name): void
 	{
 		$this->ensureConnection();
-		$sql = sprintf('DELETE FROM %s WHERE name = :name', $this->_table);
-		$command = $this->getDbConnection()->createCommand($sql);
+		$this->assertName($name);
+		unset($this->_layoutChecked[$name]);
+		if ($this->_mode !== self::MODE_TOKEN) {
+			$this->deleteMetaRow($name);
+			return;
+		}
+		// The metadata row is only part of a per-token model; leaving the token and category
+		// rows behind would make the name reappear on the next save with counts from the model
+		// that was deleted.  So all of it goes, or none.
+		$work = function () use ($name): void {
+			$this->deleteTokenRows($name);
+			$this->deleteMetaRow($name);
+		};
+		$connection = $this->getDbConnection();
+		if ($connection instanceof TDbConnection && $connection->getCurrentTransaction() !== null) {
+			// The application's own transaction already makes it one step.
+			$work();
+			return;
+		}
+		$this->transactional($work);
+	}
+
+	/**
+	 * Removes a model's metadata row.
+	 * @param string $name The model name.
+	 */
+	private function deleteMetaRow(string $name): void
+	{
+		$command = $this->getDbConnection()->createCommand(sprintf('DELETE FROM %s WHERE name = :name', $this->_table));
 		$command->bindValue(':name', $name);
 		$command->execute();
-		if ($this->_mode === self::MODE_TOKEN) {
-			// The metadata row is only part of a per-token model; leaving the token and
-			// category rows behind would make the name reappear on the next save with counts
-			// from the model that was deleted.
-			$this->deleteTokenRows($name);
-		}
-		unset($this->_layoutChecked[$name]);
 	}
 
 	/**
@@ -758,6 +800,10 @@ class TSqlBayesianStorage extends TComponent implements IBayesianHistogramStorag
 	public function saveTokenModel(string $name, array $meta, array $categories, array $tokens): void
 	{
 		$this->ensureTokenMode();
+		$this->assertName($name);
+		foreach ($categories as $category => $_) {
+			$this->assertName((string) $category);
+		}
 		$families = TBayesianTokenHistogram::families($meta['histograms'] ?? null);
 		unset($meta['histogramMode']);
 		if ($families !== []) {
@@ -768,7 +814,7 @@ class TSqlBayesianStorage extends TComponent implements IBayesianHistogramStorag
 		$encoded = TBayesianPayload::encodeTokenMeta($meta, self::TOKEN_LAYOUT_VERSION);
 		$rows = [];
 		foreach ($tokens as $token => $perCategory) {
-			$key = self::encodeToken((string) $token);
+			$key = $this->encodeToken((string) $token);
 			foreach ($perCategory as $category => $stats) {
 				$rows[] = [$key, (string) $category, max(0, (int) $stats['count']), max(0, (int) $stats['docCount'])];
 			}
@@ -786,7 +832,7 @@ class TSqlBayesianStorage extends TComponent implements IBayesianHistogramStorag
 			if (self::effectiveMode($families, $meta) === self::HISTOGRAM_DEFERRED) {
 				$this->insertTokenRows($name, $rows, '_folded');
 			}
-			$this->incrementVocabularySize($name, $this->insertVocabulary($name, array_keys(self::encodeTokens(array_keys($tokens)))));
+			$this->incrementVocabularySize($name, $this->insertVocabulary($name, array_keys($this->encodeTokens(array_keys($tokens)))));
 			$transaction->commit();
 		} catch (\Throwable $e) {
 			if ($transaction->getActive()) {
@@ -811,6 +857,7 @@ class TSqlBayesianStorage extends TComponent implements IBayesianHistogramStorag
 	public function loadTokenMeta(string $name): ?array
 	{
 		$this->ensureTokenMode();
+		$this->assertName($name);
 		$this->ensureLayout($name);
 		$meta = $this->load($name);
 		if ($meta === null) {
@@ -832,6 +879,7 @@ class TSqlBayesianStorage extends TComponent implements IBayesianHistogramStorag
 	public function loadTokenCategories(string $name): array
 	{
 		$this->ensureTokenMode();
+		$this->assertName($name);
 		$sql = sprintf(
 			'SELECT category, doc_count, total_tokens FROM %s_categories WHERE model = :model ORDER BY category ASC',
 			$this->_table
@@ -858,7 +906,8 @@ class TSqlBayesianStorage extends TComponent implements IBayesianHistogramStorag
 	public function loadTokens(string $name, array $tokens): array
 	{
 		$this->ensureTokenMode();
-		return $this->selectTokenRows($name, self::encodeTokens($tokens), false);
+		$this->assertName($name);
+		return $this->selectTokenRows($name, $this->encodeTokens($tokens), false);
 	}
 
 	/**
@@ -929,10 +978,12 @@ class TSqlBayesianStorage extends TComponent implements IBayesianHistogramStorag
 	public function applyDeltas(string $name, string $category, array $tokenDeltas, array $meta, array $categoryStats): void
 	{
 		$this->ensureTokenMode();
+		$this->assertName($name);
+		$this->assertName($category);
 		$this->ensureLayout($name);
 		$rows = [];
 		foreach ($tokenDeltas as $token => $delta) {
-			$rows[self::encodeToken((string) $token)] = [(int) ($delta['count'] ?? 0), (int) ($delta['docCount'] ?? 0)];
+			$rows[$this->encodeToken((string) $token)] = [(int) ($delta['count'] ?? 0), (int) ($delta['docCount'] ?? 0)];
 		}
 		ksort($rows, SORT_STRING);
 		$documentDelta = (int) ($categoryStats['documentCount'] ?? 0);
@@ -1010,7 +1061,13 @@ class TSqlBayesianStorage extends TComponent implements IBayesianHistogramStorag
 		if ($plan['locked'] && !$plan['rebuild']) {
 			$before = $this->selectTokenRows($name, $keys, true);
 		}
-		$transitions = $this->incrementTokenRows($name, $category, $rows, $plan['rowLocal']);
+		$removed = null;
+		$transitions = $this->incrementTokenRows($name, $category, $rows, $plan['rowLocal'], $removed);
+		if ($removed !== null) {
+			// The category's total goes down by what its tokens really lost: withdrawing words
+			// it never had takes nothing away.
+			$tokenDelta = max($tokenDelta, -$removed);
+		}
 		$this->incrementCategoryRow($name, $category, $documentDelta, $tokenDelta);
 		$this->incrementVocabularySize($name, $newTokens - $this->pruneVocabulary($name, $rows));
 		if ($plan['rebuild']) {
@@ -1133,6 +1190,7 @@ class TSqlBayesianStorage extends TComponent implements IBayesianHistogramStorag
 	public function loadTokenHistograms(string $name, array $families): array
 	{
 		$this->ensureTokenMode();
+		$this->assertName($name);
 		$families = TBayesianTokenHistogram::families($families);
 		if ($families === []) {
 			return [];
@@ -1171,6 +1229,7 @@ class TSqlBayesianStorage extends TComponent implements IBayesianHistogramStorag
 	public function rebuildTokenHistograms(string $name, array $families): void
 	{
 		$this->ensureTokenMode();
+		$this->assertName($name);
 		$this->ensureLayout($name);
 		$meta = $this->load($name);
 		if ($meta === null) {
@@ -1243,6 +1302,7 @@ class TSqlBayesianStorage extends TComponent implements IBayesianHistogramStorag
 	public function foldTokenHistograms(string $name, int $limit = 1000): int
 	{
 		$this->ensureTokenMode();
+		$this->assertName($name);
 		$this->ensureLayout($name);
 		$meta = $this->load($name);
 		$families = TBayesianTokenHistogram::families(($meta ?? [])['histograms'] ?? null);
@@ -1287,6 +1347,7 @@ class TSqlBayesianStorage extends TComponent implements IBayesianHistogramStorag
 	public function getPendingTokenCount(string $name): int
 	{
 		$this->ensureTokenMode();
+		$this->assertName($name);
 		$command = $this->getDbConnection()->createCommand(sprintf('SELECT COUNT(*) FROM %s_journal WHERE model = :model', $this->_table));
 		$command->bindValue(':model', $name);
 		return TBayesianPayload::int($command->queryScalar());
@@ -1310,6 +1371,7 @@ class TSqlBayesianStorage extends TComponent implements IBayesianHistogramStorag
 	public function maintainTokenHistograms(string $name, int $batch = 1000): int
 	{
 		$this->ensureTokenMode();
+		$this->assertName($name);
 		$this->ensureLayout($name);
 		$meta = $this->load($name);
 		$families = TBayesianTokenHistogram::families(($meta ?? [])['histograms'] ?? null);
@@ -1349,6 +1411,7 @@ class TSqlBayesianStorage extends TComponent implements IBayesianHistogramStorag
 	{
 		self::assertHistogramMode($mode);
 		$this->ensureTokenMode();
+		$this->assertName($name);
 		$this->ensureLayout($name);
 		$meta = $this->load($name);
 		if ($meta === null) {
@@ -1812,7 +1875,7 @@ class TSqlBayesianStorage extends TComponent implements IBayesianHistogramStorag
 			$command->bindValue(':model', $name);
 			foreach ($command->queryAll() as $row) {
 				$token = (string) $row['token'];
-				$key = self::encodeToken($token);
+				$key = $this->encodeToken($token);
 				if ($key === $token) {
 					continue;
 				}
@@ -1943,14 +2006,18 @@ class TSqlBayesianStorage extends TComponent implements IBayesianHistogramStorag
 	 * @param string $category The category name.
 	 * @param array<string, array{0:int, 1:int}> $rows The count and document-count deltas, keyed by token storage key.
 	 * @param bool $trackDocuments Whether to report each row's document count before and after.
+	 * @param ?int $removed Receives how many occurrences the negative deltas really took from
+	 * the rows, which hold no less than zero; null when no delta is negative.
 	 * @return array<string, array{0:int, 1:int}> The document count before and after the write,
 	 * keyed by token storage key; empty unless asked for.
 	 */
-	private function incrementTokenRows(string $name, string $category, array $rows, bool $trackDocuments = false): array
+	private function incrementTokenRows(string $name, string $category, array $rows, bool $trackDocuments = false, ?int &$removed = null): array
 	{
 		$table = $this->_table . '_tokens';
 		$transitions = [];
+		$removed = null;
 		foreach (array_chunk($rows, self::ROW_CHUNK, true) as $batch) {
+			$withdraws = false;
 			$values = [];
 			$bind = [];
 			$index = 0;
@@ -1962,6 +2029,7 @@ class TSqlBayesianStorage extends TComponent implements IBayesianHistogramStorag
 				// A row that does not exist yet starts at the clamped delta, never below zero.
 				$bind[':n' . $index] = max(0, $count);
 				$bind[':d' . $index] = max(0, $docCount);
+				$withdraws = $withdraws || $count < 0;
 				$index++;
 			}
 			$sql = $this->upsertIncrementSql($table, ['model', 'token', 'category'], ['cnt', 'doccnt'], implode(', ', $values));
@@ -1973,13 +2041,18 @@ class TSqlBayesianStorage extends TComponent implements IBayesianHistogramStorag
 			// Both cannot come from one bind, so rows with a negative delta are re-applied as
 			// an update when the row already existed.
 			$command->execute();
-			if ($trackDocuments) {
+			if ($trackDocuments || $withdraws) {
 				// The upsert holds this transaction's lock on every row of the batch, and has
 				// added the positive deltas but not the negative ones.  Read now, the rows give
 				// both ends of each transition exactly, whatever other writers are doing.
-				foreach ($this->selectLockedDocumentCounts($name, $category, array_keys($batch)) as $key => $current) {
-					$docCount = $batch[$key][1];
-					$transitions[$key] = $docCount >= 0 ? [$current - $docCount, $current] : [$current, max(0, $current + $docCount)];
+				foreach ($this->selectLockedCounts($name, $category, array_keys($batch)) as $key => [$held, $current]) {
+					[$count, $docCount] = $batch[$key];
+					if ($count < 0) {
+						$removed = ($removed ?? 0) + min($held, -$count);
+					}
+					if ($trackDocuments) {
+						$transitions[$key] = $docCount >= 0 ? [$current - $docCount, $current] : [$current, max(0, $current + $docCount)];
+					}
 				}
 			}
 			$this->applyNegativeDeltas($name, $category, $batch);
@@ -1988,7 +2061,7 @@ class TSqlBayesianStorage extends TComponent implements IBayesianHistogramStorag
 	}
 
 	/**
-	 * Reads the document counts of rows this transaction has already locked, in one category.
+	 * Reads the counts of rows this transaction has already locked, in one category.
 	 *
 	 * The read names the category so that it touches only those rows: reaching for the same
 	 * tokens' rows in other categories would take locks another writer may hold while waiting
@@ -1997,16 +2070,16 @@ class TSqlBayesianStorage extends TComponent implements IBayesianHistogramStorag
 	 * @param string $name The model name.
 	 * @param string $category The category name.
 	 * @param array<int, int|string> $keys The token storage keys.
-	 * @return array<string, int> The document counts, keyed by token storage key.
+	 * @return array<string, array{0:int, 1:int}> The occurrences and the document count, keyed by token storage key.
 	 */
-	private function selectLockedDocumentCounts(string $name, string $category, array $keys): array
+	private function selectLockedCounts(string $name, string $category, array $keys): array
 	{
 		$placeholders = [];
 		foreach ($keys as $index => $_) {
 			$placeholders[] = ':t' . $index;
 		}
 		$command = $this->getDbConnection()->createCommand(sprintf(
-			'SELECT token, doccnt FROM %s_tokens WHERE model = :model AND category = :category AND token IN (%s)%s',
+			'SELECT token, cnt, doccnt FROM %s_tokens WHERE model = :model AND category = :category AND token IN (%s)%s',
 			$this->_table,
 			implode(', ', $placeholders),
 			$this->getDbConnection()->getDriverName() === 'sqlite' ? '' : ' FOR UPDATE'
@@ -2018,7 +2091,7 @@ class TSqlBayesianStorage extends TComponent implements IBayesianHistogramStorag
 		}
 		$out = [];
 		foreach ($command->queryAll() as $row) {
-			$out[(string) $row['token']] = (int) $row['doccnt'];
+			$out[(string) $row['token']] = [(int) $row['cnt'], (int) $row['doccnt']];
 		}
 		return $out;
 	}
@@ -2251,6 +2324,24 @@ class TSqlBayesianStorage extends TComponent implements IBayesianHistogramStorag
 			$command->bindValue(':model', $name);
 			$command->execute();
 		}
+	}
+
+	/**
+	 * Keeps the password out of what `print_r()`, `var_dump()` and error pages show, along with
+	 * the connection objects that hold it too.
+	 * @return array<string, mixed> The state to show.
+	 * @since 0.2.1
+	 */
+	public function __debugInfo(): array
+	{
+		$state = (array) $this;
+		foreach ($state as $key => $value) {
+			if ($value instanceof IDataConnection) {
+				$state[$key] = $value::class;
+			}
+		}
+		$state["\0" . self::class . "\0_password"] = $this->_password === null ? null : '(set)';
+		return $state;
 	}
 
 	/**

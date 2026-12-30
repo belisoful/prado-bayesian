@@ -79,6 +79,18 @@ class TNaiveBayesClassifier extends TComponent implements IBayesianClassifier
 	 */
 	public const FORMAT_VERSION = 1;
 
+	/**
+	 * The default of {@see setMaxDocumentBytes() MaxDocumentBytes}: 1 MiB.
+	 * @since 0.2.1
+	 */
+	public const DEFAULT_MAX_DOCUMENT_BYTES = 1048576;
+
+	/**
+	 * The default of {@see setMaxDocumentTokens() MaxDocumentTokens}.
+	 * @since 0.2.1
+	 */
+	public const DEFAULT_MAX_DOCUMENT_TOKENS = 10000;
+
 	/** @var ?string The model identifier (used as the storage key when persisted). */
 	private ?string $_name = null;
 
@@ -109,6 +121,21 @@ class TNaiveBayesClassifier extends TComponent implements IBayesianClassifier
 	 */
 	private array $_extra = [];
 
+	/** @var int The most bytes of text one document may have; 0 for no limit. */
+	private int $_maxDocumentBytes = self::DEFAULT_MAX_DOCUMENT_BYTES;
+
+	/** @var int The most distinct tokens one document may have; 0 for no limit. */
+	private int $_maxDocumentTokens = self::DEFAULT_MAX_DOCUMENT_TOKENS;
+
+	/** @var bool Whether {@see scoreEach()} is running, so the last document's counts are kept for the next. */
+	private bool $_keepCounts = false;
+
+	/** @var string[] The tokens {@see $_counts} were counted from. */
+	private array $_countedTokens = [];
+
+	/** @var array<string, int> The counts of {@see $_countedTokens}, shared by the categories a document is scored for. */
+	private array $_counts = [];
+
 	/**
 	 * Initializes the classifier with a default {@see TWordTokenizer}.
 	 */
@@ -138,14 +165,15 @@ class TNaiveBayesClassifier extends TComponent implements IBayesianClassifier
 	 * Adds one document to a category.
 	 * @param string $category The category name.
 	 * @param string|string[] $document The document.
-	 * @throws TInvalidDataValueException When the category name is empty.
+	 * @throws TInvalidDataValueException When the category name is empty, or the document is
+	 * larger than {@see getMaxDocumentBytes()} or {@see getMaxDocumentTokens()} allow.
 	 */
 	public function trainOne(string $category, $document): void
 	{
 		if ($category === '') {
 			throw new TInvalidDataValueException('bayesian_category_required');
 		}
-		$tokens = is_array($document) ? array_values($document) : $this->_tokenizer->tokenize($document);
+		$tokens = $this->tokenize($document);
 		$vocabulary = $this->_vocabulary;
 		if ($vocabulary instanceof TLazyBayesianVocabulary) {
 			// Storage-backed: write this document's deltas rather than accumulating a whole
@@ -183,7 +211,8 @@ class TNaiveBayesClassifier extends TComponent implements IBayesianClassifier
 	 * the clamped counts.
 	 * @param string $category The category name.
 	 * @param string|string[] $document The document.
-	 * @throws TInvalidDataValueException When the category name is empty.
+	 * @throws TInvalidDataValueException When the category name is empty, or the document is
+	 * larger than {@see getMaxDocumentBytes()} or {@see getMaxDocumentTokens()} allow.
 	 * @since 0.2.0
 	 */
 	public function untrainOne(string $category, $document): void
@@ -191,7 +220,7 @@ class TNaiveBayesClassifier extends TComponent implements IBayesianClassifier
 		if ($category === '') {
 			throw new TInvalidDataValueException('bayesian_category_required');
 		}
-		$tokens = is_array($document) ? array_values($document) : $this->_tokenizer->tokenize($document);
+		$tokens = $this->tokenize($document);
 		$vocabulary = $this->_vocabulary;
 		if ($vocabulary instanceof TLazyBayesianVocabulary) {
 			$vocabulary->withdrawDocument($category, $tokens, $this->exportTokenMeta());
@@ -200,6 +229,54 @@ class TNaiveBayesClassifier extends TComponent implements IBayesianClassifier
 		}
 		$vocabulary->removeDocument($category, $tokens);
 		$this->onTrainingChanged();
+	}
+
+	/**
+	 * Returns the tokens of a document as training and scoring see them, within the limits of
+	 * {@see setMaxDocumentBytes()} and {@see setMaxDocumentTokens()}.
+	 * @param string|string[] $document The document: text, or a list of tokens.
+	 * @throws TInvalidDataValueException `bayesian_document_too_large` when the document
+	 * exceeds a limit.
+	 * @return string[] The tokens, in order.
+	 * @since 0.2.1
+	 */
+	public function tokenize($document): array
+	{
+		if (is_array($document)) {
+			$tokens = array_values($document);
+		} else {
+			if ($this->_maxDocumentBytes > 0 && strlen($document) > $this->_maxDocumentBytes) {
+				throw new TInvalidDataValueException('bayesian_document_too_large', (string) strlen($document), 'bytes', (string) $this->_maxDocumentBytes);
+			}
+			$tokens = $this->_tokenizer->tokenize($document);
+		}
+		if ($this->_maxDocumentTokens > 0 && count($tokens) > $this->_maxDocumentTokens) {
+			// Counted by sorting, not with array keys: a text can be written so that all its
+			// words share a hash, and counting would then take the time the limit is to save.
+			// Sorted in batches, to need no second copy of a long list and to stop at the
+			// limit; a batch is at least as long as the result so far, which keeps the
+			// repeated sorting in proportion to the document.
+			$distinct = [];
+			$total = count($tokens);
+			for ($offset = 0; $offset < $total; $offset += $size) {
+				$size = max(16384, count($distinct));
+				$sorted = array_merge($distinct, array_slice($tokens, $offset, $size));
+				sort($sorted, SORT_STRING);
+				$distinct = [];
+				$previous = null;
+				foreach ($sorted as $token) {
+					$token = (string) $token;
+					if ($token !== $previous) {
+						$distinct[] = $token;
+						$previous = $token;
+					}
+				}
+				if (count($distinct) > $this->_maxDocumentTokens) {
+					throw new TInvalidDataValueException('bayesian_document_too_large', (string) count($distinct), 'or more distinct tokens', (string) $this->_maxDocumentTokens);
+				}
+			}
+		}
+		return $tokens;
 	}
 
 	/**
@@ -265,8 +342,40 @@ class TNaiveBayesClassifier extends TComponent implements IBayesianClassifier
 	 */
 	public function logScores($document): array
 	{
-		$tokens = is_array($document) ? array_values($document) : $this->_tokenizer->tokenize($document);
-		return $this->scoreTokens($tokens);
+		$tokens = $this->tokenize($document);
+		try {
+			return $this->scoreTokens($tokens);
+		} finally {
+			if (!$this->_keepCounts) {
+				$this->_countedTokens = [];
+				$this->_counts = [];
+			}
+		}
+	}
+
+	/**
+	 * Returns {@see score()} for each of several documents.  The scores are the same as those of
+	 * separate calls; documents that begin alike, such as a recommender's context followed by
+	 * each candidate, share the work of counting the tokens they have in common.
+	 * @param iterable<array-key, string|string[]> $documents The documents, under distinct keys.
+	 * @throws TInvalidDataValueException When a document is larger than the limits allow.
+	 * @return array<array-key, array<string, float>> The scores of each document, under its key.
+	 * @since 0.2.1
+	 */
+	public function scoreEach(iterable $documents): array
+	{
+		$out = [];
+		$this->_keepCounts = true;
+		try {
+			foreach ($documents as $key => $document) {
+				$out[$key] = $this->score($document);
+			}
+		} finally {
+			$this->_keepCounts = false;
+			$this->_countedTokens = [];
+			$this->_counts = [];
+		}
+		return $out;
 	}
 
 	/**
@@ -438,16 +547,49 @@ class TNaiveBayesClassifier extends TComponent implements IBayesianClassifier
 	}
 
 	/**
-	 * Aggregates a token sequence into a (token => count) map.
+	 * Aggregates a token sequence into a (token => count) map, in the order the tokens first
+	 * appear.
+	 *
+	 * The last map is kept and brought up to date from the first token that differs, so the
+	 * categories of one document share one count, and so do documents that begin alike.
+	 * Counting is what a text of words chosen to share a hash makes slow, with the square of
+	 * their number.
 	 * @param string[] $tokens The tokens.
 	 * @return array<string, int> The counts.
 	 */
 	protected function aggregate(array $tokens): array
 	{
-		$counts = [];
-		foreach ($tokens as $token) {
+		if ($this->_countedTokens === $tokens) {
+			return $this->_counts;
+		}
+		$previous = $this->_countedTokens;
+		$shared = 0;
+		$limit = min(count($previous), count($tokens));
+		while ($shared < $limit && $previous[$shared] === $tokens[$shared]) {
+			$shared++;
+		}
+		// Taken out of the property, so the map is changed in place rather than copied.
+		$counts = $this->_counts;
+		$this->_counts = [];
+		$this->_countedTokens = [];
+		if ($shared === 0) {
+			$counts = [];
+		} else {
+			// Backwards, so a token leaves the map exactly when its first appearance goes and
+			// takes its place at the end when it appears again.
+			for ($i = count($previous) - 1; $i >= $shared; $i--) {
+				$token = $previous[$i];
+				if (--$counts[$token] === 0) {
+					unset($counts[$token]);
+				}
+			}
+		}
+		for ($i = $shared, $count = count($tokens); $i < $count; $i++) {
+			$token = $tokens[$i];
 			$counts[$token] = ($counts[$token] ?? 0) + 1;
 		}
+		$this->_countedTokens = $tokens;
+		$this->_counts = $counts;
 		return $counts;
 	}
 
@@ -581,7 +723,8 @@ class TNaiveBayesClassifier extends TComponent implements IBayesianClassifier
 	}
 
 	/**
-	 * Loads a previously-saved trained state by name.  Requires a storage backend.
+	 * Loads a previously-saved trained state by name.  Requires a storage backend.  When the
+	 * load fails the classifier keeps the state it had.
 	 * @param string $name The model name.
 	 * @throws TConfigurationException When storage is unset or the model is unknown.
 	 */
@@ -631,19 +774,10 @@ class TNaiveBayesClassifier extends TComponent implements IBayesianClassifier
 		}
 		$vocabulary = new TLazyBayesianVocabulary($storage, $name);
 		$vocabulary->initialize($meta, $storage->loadTokenCategories($name));
+		$this->importSettings($meta);
 		$this->_vocabulary = $vocabulary;
-
-		$alpha = TBayesianPayload::float($meta['alpha'] ?? null, 1.0);
-		$this->_alpha = $alpha > 0.0 ? $alpha : 1.0;
-		$this->_useTfidf = TBayesianPayload::bool($meta['useTfidf'] ?? null, true);
-		$this->_spamCategory = TBayesianPayload::string($meta['spamCategory'] ?? null, 'spam');
-		$tokenizer = $meta['tokenizer'] ?? null;
-		if (is_array($tokenizer)) {
-			$this->importTokenizer(TBayesianPayload::map($tokenizer));
-		}
 		$this->onTrainingChanged();
 		$this->importAggregates(TBayesianPayload::map($meta['aggregates'] ?? null));
-		$this->importCalibrationAndExtra($meta);
 		$this->_name = $name;
 	}
 
@@ -821,32 +955,48 @@ class TNaiveBayesClassifier extends TComponent implements IBayesianClassifier
 			);
 			$categories[] = $cat;
 		}
+		$this->importSettings($payload);
+		if (!$this->_vocabulary->getSupportsFullScan()) {
+			// Bound to the per-token model loaded before, which this payload must not write to.
+			$this->_vocabulary = new TBayesianVocabulary();
+		}
 		$this->_vocabulary->setStats(
 			$categories,
 			TBayesianPayload::intMap($payload['documentFrequency'] ?? null),
 			TBayesianPayload::int($payload['totalDocuments'] ?? null)
 		);
-		$alpha = TBayesianPayload::float($payload['alpha'] ?? null, 1.0);
-		$this->_alpha = $alpha > 0.0 ? $alpha : 1.0;
-		$this->_useTfidf = TBayesianPayload::bool($payload['useTfidf'] ?? null, true);
-		$this->_spamCategory = TBayesianPayload::string($payload['spamCategory'] ?? null, 'spam');
-		$tokenizer = $payload['tokenizer'] ?? null;
-		if (is_array($tokenizer)) {
-			$this->importTokenizer(TBayesianPayload::map($tokenizer));
-		}
-		$this->importCalibrationAndExtra($payload);
 		$this->onTrainingChanged();
 	}
 
 	/**
-	 * Restores the calibration and the extra state a payload or per-token metadata carries;
-	 * a payload without them (0.1.0, or never calibrated) leaves both empty.
+	 * Restores the settings a payload or per-token metadata carries.  What can be refused comes
+	 * first and the tokenizer is put back when it is, so a refused model leaves the classifier
+	 * as it was.  A payload without a calibration or extra state (0.1.0, or never calibrated)
+	 * leaves both empty.
 	 * @param array<string, mixed> $payload The payload or metadata.
+	 * @throws TInvalidDataValueException When the tokenizer or the calibration cannot be restored.
 	 */
-	private function importCalibrationAndExtra(array $payload): void
+	private function importSettings(array $payload): void
 	{
 		$calibration = $payload['calibration'] ?? null;
-		$this->_calibration = is_array($calibration) ? TTemperatureScaling::import(TBayesianPayload::map($calibration)) : null;
+		$calibration = is_array($calibration) ? TTemperatureScaling::import(TBayesianPayload::map($calibration)) : null;
+		$tokenizer = $payload['tokenizer'] ?? null;
+		if (is_array($tokenizer)) {
+			$current = $this->_tokenizer;
+			$config = $current->exportConfig();
+			try {
+				$this->importTokenizer(TBayesianPayload::map($tokenizer));
+			} catch (\Throwable $e) {
+				$this->_tokenizer = $current;
+				$current->importConfig($config);
+				throw $e;
+			}
+		}
+		$alpha = TBayesianPayload::float($payload['alpha'] ?? null, 1.0);
+		$this->_alpha = $alpha > 0.0 ? $alpha : 1.0;
+		$this->_useTfidf = TBayesianPayload::bool($payload['useTfidf'] ?? null, true);
+		$this->_spamCategory = TBayesianPayload::string($payload['spamCategory'] ?? null, 'spam');
+		$this->_calibration = $calibration;
 		$this->_extra = [];
 		foreach (TBayesianPayload::map($payload['extra'] ?? null) as $owner => $state) {
 			if (is_array($state)) {
@@ -919,6 +1069,53 @@ class TNaiveBayesClassifier extends TComponent implements IBayesianClassifier
 	public function setTokenizer(IBayesianTokenizer $value): void
 	{
 		$this->_tokenizer = $value;
+	}
+
+	/**
+	 * Returns the most bytes of text one document may have; 0 for no limit.
+	 * @return int The limit.
+	 * @since 0.2.1
+	 */
+	public function getMaxDocumentBytes(): int
+	{
+		return $this->_maxDocumentBytes;
+	}
+
+	/**
+	 * Sets the most bytes of text one document may have, for training and scoring alike.  A
+	 * longer one is refused with `bayesian_document_too_large`.  The limit belongs to this
+	 * object and is not saved with the model.
+	 * @param int $value The limit; values below 1 mean no limit.
+	 * @since 0.2.1
+	 */
+	public function setMaxDocumentBytes(int $value): void
+	{
+		$this->_maxDocumentBytes = max(0, $value);
+	}
+
+	/**
+	 * Returns the most distinct tokens one document may have; 0 for no limit.
+	 * @return int The limit.
+	 * @since 0.2.1
+	 */
+	public function getMaxDocumentTokens(): int
+	{
+		return $this->_maxDocumentTokens;
+	}
+
+	/**
+	 * Sets the most distinct tokens one document may have, for training and scoring alike.  A
+	 * document with more is refused with `bayesian_document_too_large`.  The limit bounds the
+	 * time a text can take whose words were chosen to collide in PHP's hash tables, which grows
+	 * with the square of their number.  Long documents under a wide {@see
+	 * \Belisoful\Prado\Util\Bayesian\Tokenizer\TNGramTokenizer} can reach it honestly; raise it
+	 * for those.  The limit belongs to this object and is not saved with the model.
+	 * @param int $value The limit; values below 1 mean no limit.
+	 * @since 0.2.1
+	 */
+	public function setMaxDocumentTokens(int $value): void
+	{
+		$this->_maxDocumentTokens = max(0, $value);
 	}
 
 	/**
