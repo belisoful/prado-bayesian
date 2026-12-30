@@ -225,15 +225,22 @@ class TBayesianHostileInputTest extends PHPUnit\Framework\TestCase
 	#[DataProvider('classifiers')]
 	public function testRankingCostsOneContextHoweverManyCandidates(string $class): void
 	{
+		$coverage = function_exists('xdebug_info') && in_array('coverage', xdebug_info('mode'), true);
 		$context = self::collidingText(65000);
 		$candidates = array_map(static fn (int $i): string => 'candidate' . $i, range(1, 40));
 		foreach ([self::trained($class), self::perToken(self::trained($class))] as $classifier) {
 			$recommender = new TBayesianRecommender();
 			$recommender->setClassifier($classifier);
 			$one = self::cpu(static fn () => $recommender->recommend([$context], ['candidate']));
-			$many = self::cpu(static fn () => $recommender->recommend([$context], $candidates));
-			// Counting the context again for each candidate costs 40 times the one.
-			self::assertLessThan(12 * max($one, 0.05), $many);
+			$many = self::cpu(static function () use ($recommender, $context, $candidates, &$ranked): void {
+				$ranked = $recommender->recommend([$context], $candidates);
+			});
+			self::assertEqualsCanonicalizing($candidates, array_keys($ranked));
+			// Counting the context again for each candidate costs 40 times the one.  Collecting
+			// coverage slows PHP code but not its hash tables, so the times say nothing then.
+			if (!$coverage) {
+				self::assertLessThan(12 * max($one, 0.05), $many);
+			}
 		}
 	}
 
